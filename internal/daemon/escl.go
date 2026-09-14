@@ -47,7 +47,7 @@ func (d *Daemon) esclRegister(ctx context.Context) error {
 	}
 	sub, err := d.escl.Subscribe(ctx, name, esclShortcuts())
 	if err != nil {
-		return fmt.Errorf("register as a scan destination: %w", err)
+		return fmt.Errorf("register as a scan destination: %w", noWalkupIfNotFound(err))
 	}
 	d.esubMu.Lock()
 	d.esub = sub

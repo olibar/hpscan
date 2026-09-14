@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -238,6 +239,16 @@ func runLoop(ctx context.Context, cfg config.Config) {
 		if time.Since(started) > time.Minute {
 			backoff = 5 * time.Second // the session was healthy; do not carry over old backoff
 		}
+		if errors.Is(err, ErrNoWalkup) {
+			// Not a fault and not transient: this model simply has no panel
+			// destination to register against. Say so once, at INFO, and stop
+			// this printer's loop instead of reconnecting until the log is
+			// useless. The other printers keep their own loops.
+			slog.Info("daemon: printer cannot be driven from its panel, not retrying",
+				"printer", cfg.Printer, "reason", err,
+				"use", "hpscan scan, or hpscan ui for multi-page")
+			return
+		}
 		slog.Error("daemon: session ended, will reconnect", "printer", cfg.Printer, "error", err, "retry_in", backoff)
 		select {
 		case <-ctx.Done():
@@ -253,6 +264,38 @@ func runLoop(ctx context.Context, cfg config.Config) {
 // errNoScanInterface means an address answered on neither LEDM nor eSCL. It
 // is the only failure worth retrying at a different address.
 var errNoScanInterface = errors.New("no scan interface")
+
+// ErrNoWalkup means the printer scans, but cannot be driven FROM its panel:
+// it has no walkup-destination resource to register against.
+//
+// Entry-level models are like this. An HP DeskJet 2600 answers both LEDM and
+// eSCL and scans perfectly well when the computer asks, but POST to the
+// walkup-subscription resource returns 404, and no amount of retrying will
+// change that. Before this was recognised the daemon treated the 404 as a
+// transient session failure and reconnected forever on a 60-second ceiling -
+// roughly 1,400 ERROR lines a day for a printer that could never register,
+// which buries the failures that do mean something.
+//
+// The printer is still useful: drive it with "hpscan scan" or "hpscan ui".
+var ErrNoWalkup = errors.New("printer does not support walkup scanning")
+
+// noWalkupIfNotFound converts the registration 404 into ErrNoWalkup. Only 404
+// counts. A 401, 403 or 500 says the resource is there and something else is
+// wrong, and those are worth retrying.
+func noWalkupIfNotFound(err error) error {
+	if err == nil {
+		return nil
+	}
+	var es *escl.StatusError
+	if errors.As(err, &es) && es.Status == http.StatusNotFound {
+		return fmt.Errorf("%w: %w", ErrNoWalkup, err)
+	}
+	var ls *ledm.StatusError
+	if errors.As(err, &ls) && ls.Status == http.StatusNotFound {
+		return fmt.Errorf("%w: %w", ErrNoWalkup, err)
+	}
+	return err
+}
 
 func runOnce(ctx context.Context, cfg config.Config) error {
 	host, port, err := resolveTarget(ctx, cfg)
@@ -332,7 +375,7 @@ func (d *Daemon) register(ctx context.Context) error {
 	// configured name in both.
 	uri, err := d.client.RegisterDestination(ctx, d.flavor, d.cfg.Name, d.cfg.Name)
 	if err != nil {
-		return err
+		return noWalkupIfNotFound(err)
 	}
 	d.destURI = uri
 	slog.Info("daemon: ready, select this computer on the printer", "printer", d.cfg.Printer, "name", d.cfg.Name,

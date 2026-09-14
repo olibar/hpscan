@@ -37,6 +37,7 @@ import (
 	"github.com/olibar/hpscan/internal/ledm"
 	"github.com/olibar/hpscan/internal/pdf"
 	"github.com/olibar/hpscan/internal/service"
+	"github.com/olibar/hpscan/internal/ui"
 )
 
 var version = "dev"
@@ -88,10 +89,12 @@ Commands:
   printer remove [host]    remove a printer (interactive pick when no host given)
   discover                 list HP scanners found on the network
   scan [file]              scan one page now from the computer
+  ui [addr]                serve the scan page (default 127.0.0.1:8081), for
+                           printers that cannot start a scan from their panel
   probe [host[:port]]      dump printer XML resources for troubleshooting
   help                     show this help
 
-Config keys for "config set": printer port name output_dir format resolution
+Config keys for "config set": printer port name output_dir format resolution ui_addr
   color_mode paper filename page_timeout log_level log_file
 Files: config %s
        log    %s
@@ -139,6 +142,8 @@ func dispatch(args []string, cfgPath string, verbose bool, runAs string) error {
 		return scanCmd(firstPrinter(cfg), rest)
 	case "probe":
 		return probeCmd(firstPrinter(cfg), rest)
+	case "ui":
+		return uiCmd(firstPrinter(cfg), rest)
 	}
 	return fmt.Errorf("unknown command %q", cmd)
 }
@@ -484,4 +489,32 @@ func probeCmd(cfg config.Config, args []string) error {
 		fmt.Printf("HTTP %d\n%s\n", status, strings.TrimSpace(string(body)))
 	}
 	return nil
+}
+
+// ---- ui -------------------------------------------------------------------
+
+// uiCmd serves the scan page. The address comes from the argument, else
+// ui_addr in the config, else loopback.
+//
+// Loopback is the default deliberately: the page has no authentication, so
+// binding it to the LAN is a decision the user has to make out loud, either
+// by passing an address or by setting ui_addr.
+func uiCmd(cfg config.Config, args []string) error {
+	ctx, cancel := signalContext()
+	defer cancel()
+
+	addr := cfg.UIAddr
+	if len(args) > 0 && args[0] != "" {
+		addr = args[0]
+	}
+	if addr == "" {
+		addr = "127.0.0.1:8081"
+	}
+	// A bare port ("8081") or a bare ":8081" both mean "this port"; the
+	// former is not a valid listen address, so make it one.
+	if !strings.Contains(addr, ":") {
+		addr = "127.0.0.1:" + addr
+	}
+	fmt.Printf("hpscan ui: open http://%s\n", addr)
+	return ui.Serve(ctx, cfg, addr)
 }
