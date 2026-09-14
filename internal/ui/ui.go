@@ -25,9 +25,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -100,10 +102,10 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /", s.handlePage)
 	mux.HandleFunc("GET /api/state", s.handleState)
-	mux.HandleFunc("POST /api/scan", s.handleScan)
-	mux.HandleFunc("POST /api/save", s.handleSave)
-	mux.HandleFunc("POST /api/reset", s.handleReset)
-	mux.HandleFunc("POST /api/undo", s.handleUndo)
+	mux.HandleFunc("POST /api/scan", guardCSRF(s.handleScan))
+	mux.HandleFunc("POST /api/save", guardCSRF(s.handleSave))
+	mux.HandleFunc("POST /api/reset", guardCSRF(s.handleReset))
+	mux.HandleFunc("POST /api/undo", guardCSRF(s.handleUndo))
 	mux.HandleFunc("GET /api/page/{n}", s.handlePagePreview)
 	return mux
 }
@@ -115,7 +117,11 @@ func Serve(ctx context.Context, cfg config.Config, addr string) error {
 		return fmt.Errorf("create output dir: %w", err)
 	}
 	srv := &http.Server{Addr: addr, Handler: s.Handler(),
-		ReadHeaderTimeout: 10 * time.Second}
+		ReadHeaderTimeout: 10 * time.Second,
+		// A scan takes as long as it takes, so there is no ReadTimeout or
+		// WriteTimeout on the whole request; IdleTimeout still reaps
+		// connections that are simply being held open.
+		IdleTimeout: 120 * time.Second}
 
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
@@ -177,8 +183,9 @@ func (s *Server) state() stateJSON {
 
 func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	writeJSON(w, http.StatusOK, s.state())
+	st := s.state()
+	s.mu.Unlock()
+	writeJSON(w, http.StatusOK, st)
 }
 
 // handleScan adds one page to the session. It holds busy for the whole scan
@@ -189,6 +196,11 @@ func (s *Server) handleScan(w http.ResponseWriter, r *http.Request) {
 	if s.busy {
 		s.mu.Unlock()
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "a scan is already running"})
+		return
+	}
+	if full, why := s.sessionFull(); full {
+		s.mu.Unlock()
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": why})
 		return
 	}
 	s.busy, s.lastErr = true, ""
@@ -228,26 +240,54 @@ func (s *Server) handleScan(w http.ResponseWriter, r *http.Request) {
 
 	s.mu.Lock()
 	s.pages = append(s.pages, pdf.Page{JPEG: img, DPI: dpi})
-	// Clear busy BEFORE snapshotting, or the reply tells the client a scan is
-	// still running when it has just finished - the deferred clear happens
-	// after this response is already written.
-	s.busy = false
 	st := s.state()
 	s.mu.Unlock()
+	// ⛔ Do NOT clear busy here as well as in the defer. Clearing it twice
+	// hands ownership away: this scan's deferred clear would then fire while
+	// a LATER scan holds the flag, letting a third start alongside it. Every
+	// access is under the mutex, so a race detector cannot see this - it is
+	// an ownership bug, not a data race. The flag is cleared once, by the
+	// defer, and the reply simply reports what the client needs to know:
+	// this scan is finished.
+	st.Busy = false
 	slog.Info("ui: page scanned", "page", st.Pages, "dpi", dpi, "bytes", len(img))
 	writeJSON(w, http.StatusOK, st)
 }
 
 // handleSave writes the accumulated pages and clears the session.
+//
+// It takes the busy flag, so it cannot run beside a scan. Without that, a
+// page scanned while the PDF was being written was silently destroyed: save
+// snapshotted the slice, wrote it, then cleared s.pages unconditionally,
+// taking the new page with it. The scan reported success and the page was
+// simply gone.
+//
+// The pages are DETACHED under the lock rather than aliased. A snapshot that
+// copies only the slice header still shares the backing array, so a later
+// undo-then-scan could overwrite a page this save had not written yet.
 func (s *Server) handleSave(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
+	if s.busy {
+		s.mu.Unlock()
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "a scan is running; try again when it finishes"})
+		return
+	}
 	if len(s.pages) == 0 {
 		s.mu.Unlock()
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "nothing scanned yet"})
 		return
 	}
-	pages := s.pages
+	pages := make([]pdf.Page, len(s.pages))
+	copy(pages, s.pages)
+	s.pages = nil // taken, not merely read: a concurrent scan starts a new document
+	s.busy = true
 	s.mu.Unlock()
+
+	defer func() {
+		s.mu.Lock()
+		s.busy = false
+		s.mu.Unlock()
+	}()
 
 	format := s.cfg.Format
 	if f := r.URL.Query().Get("format"); f == "pdf" || f == "jpeg" {
@@ -256,14 +296,19 @@ func (s *Server) handleSave(w http.ResponseWriter, r *http.Request) {
 
 	written, err := s.write(pages, format)
 	if err != nil {
+		// Put them back. Losing the only copy of a scanned page because the
+		// disk was full would be far worse than an awkward error.
+		s.mu.Lock()
+		s.pages = append(pages, s.pages...)
+		s.mu.Unlock()
 		s.fail(w, "save", err)
 		return
 	}
 
 	s.mu.Lock()
-	s.pages = nil
 	st := s.state()
 	s.mu.Unlock()
+	st.Busy = false
 	slog.Info("ui: saved", "files", written, "pages", len(pages))
 	writeJSON(w, http.StatusOK, map[string]any{"saved": written, "state": st})
 }
@@ -284,23 +329,27 @@ func (s *Server) write(pages []pdf.Page, format string) ([]string, error) {
 			if len(pages) > 1 {
 				name = fmt.Sprintf("%s_p%d", base, i+1)
 			}
-			path := uniquePath(dir, name, "jpg")
-			if err := os.WriteFile(path, p.JPEG, 0o644); err != nil {
-				return out, fmt.Errorf("write %s: %w", path, err)
+			f, path, err := createUnique(dir, name, "jpg")
+			if err != nil {
+				return out, err
+			}
+			if err := writeAndClose(f, path, func(w io.Writer) error {
+				_, werr := w.Write(p.JPEG)
+				return werr
+			}); err != nil {
+				return out, err
 			}
 			out = append(out, path)
 		}
 		return out, nil
 	}
 
-	path := uniquePath(dir, base, "pdf")
-	f, err := os.Create(path)
+	f, path, err := createUnique(dir, base, "pdf")
 	if err != nil {
-		return nil, fmt.Errorf("create %s: %w", path, err)
+		return nil, err
 	}
-	defer f.Close()
-	if err := pdf.Write(f, pages); err != nil {
-		return nil, fmt.Errorf("write %s: %w", path, err)
+	if err := writeAndClose(f, path, func(w io.Writer) error { return pdf.Write(w, pages) }); err != nil {
+		return nil, err
 	}
 	return []string{path}, nil
 }
@@ -318,16 +367,54 @@ func (s *Server) filename() string {
 	return name
 }
 
-// uniquePath never overwrites: two scans in the same second are unusual but
-// losing one of them is worse than an ugly suffix.
-func uniquePath(dir, base, ext string) string {
-	path := filepath.Join(dir, base+"."+ext)
+// createUnique opens a file nobody else holds, and never overwrites one.
+//
+// ⛔ Stat-then-create is not good enough. Two saves in the same second both
+// see the name free and both then create it with truncation, so one document
+// silently lands on top of the other. O_EXCL makes the check and the claim a
+// single operation, which is the only version that holds under concurrency.
+//
+// The loop is bounded: an output directory that has become untraversable
+// fails every Stat, and an unbounded search would spin forever generating
+// suffixes rather than reporting the real problem.
+func createUnique(dir, base, ext string) (*os.File, string, error) {
+	const maxAttempts = 500
+	name := base + "." + ext
 	for i := 2; ; i++ {
-		if _, err := os.Stat(path); os.IsNotExist(err) {
-			return path
+		path := filepath.Join(dir, name)
+		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+		if err == nil {
+			return f, path, nil
 		}
-		path = filepath.Join(dir, fmt.Sprintf("%s_%d.%s", base, i, ext))
+		if !os.IsExist(err) {
+			return nil, "", fmt.Errorf("create %s: %w", path, err)
+		}
+		if i > maxAttempts {
+			return nil, "", fmt.Errorf("create %s: %d names in use, giving up", path, maxAttempts)
+		}
+		name = fmt.Sprintf("%s_%d.%s", base, i, ext)
 	}
+}
+
+// writeAndClose runs fn against the file, then closes it, and REMOVES the
+// file if either step fails.
+//
+// Two things this fixes. A failure part-way through leaves a truncated PDF
+// sitting in the scans folder looking like a real document. And Close is
+// where some filesystems - network shares especially - first report that the
+// data never landed; ignoring it meant reporting a successful save and then
+// clearing the only copy of the pages from memory.
+func writeAndClose(f *os.File, path string, fn func(io.Writer) error) error {
+	if err := fn(f); err != nil {
+		f.Close()
+		os.Remove(path)
+		return fmt.Errorf("write %s: %w", path, err)
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(path)
+		return fmt.Errorf("close %s: %w", path, err)
+	}
+	return nil
 }
 
 func (s *Server) handleReset(w http.ResponseWriter, r *http.Request) {
@@ -356,14 +443,23 @@ func (s *Server) handleUndo(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handlePagePreview(w http.ResponseWriter, r *http.Request) {
 	n, err := strconv.Atoi(r.PathValue("n"))
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err != nil || n < 1 || n > len(s.pages) {
+	var img []byte
+	if err == nil && n >= 1 && n <= len(s.pages) {
+		img = s.pages[n-1].JPEG
+	}
+	s.mu.Unlock()
+	// ⛔ The write happens with the mutex RELEASED. Holding it across
+	// w.Write means one client that stops reading - a phone that slept, a
+	// stalled socket - blocks every other request on the session until its
+	// buffers drain. A scan page is megabytes, so this is reachable by
+	// accident, not just by malice.
+	if img == nil {
 		http.NotFound(w, r)
 		return
 	}
 	w.Header().Set("Content-Type", "image/jpeg")
 	w.Header().Set("Cache-Control", "no-store")
-	_, _ = w.Write(s.pages[n-1].JPEG)
+	_, _ = w.Write(img)
 }
 
 func (s *Server) handlePage(w http.ResponseWriter, r *http.Request) {
@@ -451,6 +547,74 @@ func (e *esclScanner) ScanPage(ctx context.Context, resolution int, color bool, 
 	img, err := e.c.ScanPage(ctx, s)
 	return img, s.Resolution, err
 }
+
+// ---- session limits -------------------------------------------------------
+
+// A session holds every page in memory until it is saved, and a browser that
+// simply goes away never ends one. At 300 dpi colour an A4 page is roughly
+// half a megabyte, so these bounds are generous for any real document while
+// still stopping an abandoned or runaway session from taking the process
+// down with it.
+var (
+	maxSessionPages = 200
+	maxSessionBytes = 512 << 20 // 512 MiB
+)
+
+// sessionFull reports whether another page would exceed the bounds. Called
+// with the mutex held.
+func (s *Server) sessionFull() (bool, string) {
+	if len(s.pages) >= maxSessionPages {
+		return true, fmt.Sprintf("this document already has %d pages; save it before scanning more", len(s.pages))
+	}
+	var total int
+	for _, p := range s.pages {
+		total += len(p.JPEG)
+	}
+	if total >= maxSessionBytes {
+		return true, fmt.Sprintf("this document is %d MB unsaved; save it before scanning more", total>>20)
+	}
+	return false, ""
+}
+
+// ---- cross-origin guard ---------------------------------------------------
+
+// guardCSRF rejects state-changing requests that a browser made on behalf of
+// another origin.
+//
+// ⚠ This matters because the page can be bound to a LAN address. A page on
+// any other site the user has open can POST a plain form to this port -
+// forms are exempt from CORS - and discard the document someone is midway
+// through scanning, or start scans on their printer. It cannot read the
+// reply, but it does not need to.
+//
+// Two checks, either of which is sufficient on its own:
+//   - Origin, when the browser sends one, must be a same-origin request.
+//   - A custom header must be present. A cross-origin form CANNOT set one,
+//     and a cross-origin fetch that sets one triggers a preflight this
+//     server does not answer.
+//
+// Non-browser callers (curl, a script) simply send the header.
+func guardCSRF(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if origin := r.Header.Get("Origin"); origin != "" {
+			if u, err := url.Parse(origin); err != nil || u.Host != r.Host {
+				writeJSON(w, http.StatusForbidden,
+					map[string]string{"error": "cross-origin request refused"})
+				return
+			}
+		}
+		if r.Header.Get(csrfHeader) == "" {
+			writeJSON(w, http.StatusForbidden, map[string]string{
+				"error": "missing " + csrfHeader + " header (cross-origin form requests are refused)"})
+			return
+		}
+		next(w, r)
+	}
+}
+
+// csrfHeader is the header the page sends on every mutating call. Its value
+// is irrelevant; that it can be set at all is the proof.
+const csrfHeader = "X-Hpscan"
 
 // ---- device-busy retry ----------------------------------------------------
 

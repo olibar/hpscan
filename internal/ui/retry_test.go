@@ -157,7 +157,18 @@ func TestScanReplyReportsNotBusy(t *testing.T) {
 	if code != http.StatusOK {
 		t.Fatalf("scan: HTTP %d", code)
 	}
-	if busy, _ := st["busy"].(bool); busy {
+	// Check the field EXISTS and is a bool. `st["busy"].(bool)` with the
+	// comma-ok discarded reports false for a missing field, so deleting
+	// Busy from the response entirely would have passed.
+	raw, ok := st["busy"]
+	if !ok {
+		t.Fatal("the scan reply has no busy field at all")
+	}
+	busy, ok := raw.(bool)
+	if !ok {
+		t.Fatalf("busy is %T, want bool", raw)
+	}
+	if busy {
 		t.Error("the scan reply says busy=true after the scan finished")
 	}
 }

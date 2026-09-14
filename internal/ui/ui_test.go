@@ -1,9 +1,11 @@
 package ui
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -67,7 +69,12 @@ func newTestServer(t *testing.T, sc *fakeScanner) (*Server, *httptest.Server, st
 
 func post(t *testing.T, ts *httptest.Server, path string) (int, map[string]any) {
 	t.Helper()
-	resp, err := ts.Client().Post(ts.URL+path, "", nil)
+	req, err := http.NewRequest(http.MethodPost, ts.URL+path, nil)
+	if err != nil {
+		t.Fatalf("build POST %s: %v", path, err)
+	}
+	req.Header.Set(csrfHeader, "1") // the page sets this; the guard requires it
+	resp, err := ts.Client().Do(req)
 	if err != nil {
 		t.Fatalf("POST %s: %v", path, err)
 	}
@@ -126,11 +133,12 @@ func TestMultiPageSessionWritesOnePDF(t *testing.T) {
 func TestSaveClearsTheSession(t *testing.T) {
 	_, ts, _ := newTestServer(t, &fakeScanner{})
 	post(t, ts, "/api/scan")
-	post(t, ts, "/api/save")
-	code, st := post(t, ts, "/api/reset")
-	if code != http.StatusOK {
-		t.Fatalf("state: HTTP %d", code)
+	if code, body := post(t, ts, "/api/save"); code != http.StatusOK {
+		t.Fatalf("save: HTTP %d (%v)", code, body)
 	}
+	// ⛔ Read the state directly. Asking /api/reset would clear the session
+	// itself, so this test passed even with the save's clear deleted.
+	st := getState(t, ts)
 	if n := int(st["pages"].(float64)); n != 0 {
 		t.Errorf("session still holds %d pages after save", n)
 	}
@@ -160,7 +168,10 @@ func TestFailedScanAddsNoPage(t *testing.T) {
 	if msg, _ := body["error"].(string); !strings.Contains(msg, "lamp failed") {
 		t.Errorf("the cause was not reported to the user: %q", msg)
 	}
-	_, st := post(t, ts, "/api/reset")
+	// Read state directly: /api/reset would have cleared the page this test
+	// is looking for, so the old version passed even when a failed scan
+	// appended one.
+	st := getState(t, ts)
 	if n := int(st["pages"].(float64)); n != 0 {
 		t.Errorf("a failed scan added %d page(s)", n)
 	}
@@ -227,6 +238,15 @@ func TestPagePreviewServesTheScannedBytes(t *testing.T) {
 	}
 	if ct := resp.Header.Get("Content-Type"); ct != "image/jpeg" {
 		t.Errorf("content-type %q, want image/jpeg", ct)
+	}
+	// Compare the body. Checking only the status and content-type passed
+	// even with the w.Write deleted.
+	got, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, onePixelJPEG) {
+		t.Errorf("preview served %d bytes, want the %d scanned bytes", len(got), len(onePixelJPEG))
 	}
 
 	// Out-of-range and rubbish indexes must 404, not panic.

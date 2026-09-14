@@ -109,7 +109,11 @@ function render(st) {
 }
 
 function call(path, opts) {
-  return fetch(path, opts || {}).then(function (r) {
+  opts = opts || {};
+  // The server refuses mutating requests without this header. A cross-origin
+  // form cannot set one, which is what makes it a CSRF guard.
+  opts.headers = Object.assign({}, opts.headers, { 'X-Hpscan': '1' });
+  return fetch(path, opts).then(function (r) {
     return r.json().then(function (j) {
       if (!r.ok) { throw new Error(j.error || ('HTTP ' + r.status)); }
       return j;

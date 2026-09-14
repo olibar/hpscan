@@ -230,6 +230,9 @@ func rediscoverTarget(ctx context.Context, cfg config.Config) (string, int, erro
 // runLoop keeps one printer session alive, reconnecting after errors.
 func runLoop(ctx context.Context, cfg config.Config) {
 	backoff := 5 * time.Second
+	// everHealthy records that this printer has held a working session. It
+	// gates the permanent stop below.
+	everHealthy := false
 	for {
 		started := time.Now()
 		err := runOnce(ctx, cfg)
@@ -238,12 +241,21 @@ func runLoop(ctx context.Context, cfg config.Config) {
 		}
 		if time.Since(started) > time.Minute {
 			backoff = 5 * time.Second // the session was healthy; do not carry over old backoff
+			everHealthy = true
 		}
-		if errors.Is(err, ErrNoWalkup) {
+		if errors.Is(err, ErrNoWalkup) && !everHealthy {
 			// Not a fault and not transient: this model simply has no panel
 			// destination to register against. Say so once, at INFO, and stop
 			// this printer's loop instead of reconnecting until the log is
 			// useless. The other printers keep their own loops.
+			//
+			// ⛔ Gated on everHealthy. A printer that HAS registered before is
+			// a different case entirely: a reboot can drop the subscription
+			// and answer 404 to the re-registration for a few seconds, and
+			// treating that as "this model cannot do walkup" would retire a
+			// working printer permanently on one transient reply. HTTP 404
+			// does not mean "never". Only a printer that has never once held
+			// a session is written off here.
 			slog.Info("daemon: printer cannot be driven from its panel, not retrying",
 				"printer", cfg.Printer, "reason", err,
 				"use", "hpscan scan, or hpscan ui for multi-page")
