@@ -27,6 +27,9 @@ type Config struct {
 	PageTimeout string `yaml:"page_timeout"`
 	LogLevel    string `yaml:"log_level"`
 	LogFile     string `yaml:"log_file"`
+	// UIAddr is where "hpscan ui" listens. Empty means loopback: the page
+	// has no authentication, so a LAN bind must be asked for explicitly.
+	UIAddr string `yaml:"ui_addr,omitempty"`
 }
 
 // Defaults returns a configuration that works without any edits once the
